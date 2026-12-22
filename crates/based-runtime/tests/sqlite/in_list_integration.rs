@@ -3,7 +3,8 @@
 //! param. An array-typed param (`text[]`, `int[]`) binds to a bind list that expands to
 //! `col IN (?, ?, …)` — one placeholder per element — so a runtime-sized set filters live rows.
 //! Covers the two lowering sites (a `where (col in $arr)` predicate and a `$arr in col` param
-//! binding), the empty array (→ `IN (NULL)`, matches nothing, never the `IN ()` syntax error),
+//! binding), the empty array (→ constant false, matches nothing, never the `IN ()` syntax error,
+//! and its negation matches every row),
 //! the optional `in $arr?` composing with the present-guard, per-element family coercion
 //! (`int[]`), and the boundary errors (a non-array arg, a wrong-typed element).
 
@@ -39,6 +40,11 @@ query find_in_opt(vals?: text[]) -> CardRow[] { list Card where (color_identity 
 
 # param-binding form `$arr in col` — the other lowering site (`param_condition`)
 query find_in_bind(vals: text[] in color_identity) -> CardRow[] order (name);
+
+# negated membership — an empty list must match every row (issue #218)
+query find_not_in(vals: text[]) -> CardRow[] { list Card where (not (color_identity in $vals)) order (name); }
+mutation rerank(vals: text[]) -> ok { update Card where (rank < 3 and not (color_identity in $vals)) { rank = 0 }; }
+query reranked() -> CardRow[] { list Card where (rank = 0) order (name); }
 
 # per-element coercion against a non-text scalar family (`int`)
 query find_ranks(ranks: int[]) -> CardRow[] { list Card where (rank in $ranks) order (name); }
@@ -125,11 +131,40 @@ async fn in_list_single_element() {
 #[tokio::test]
 async fn empty_in_list_matches_nothing() {
     let (c, backend) = backend().await;
-    // An empty array lowers to `col IN (NULL)` — a legal statement that matches no row (never
+    // An empty array lowers to a constant false — a legal statement that matches no row (never
     // the `IN ()` syntax error).
     let r = call(&c, &backend, "/q/find_in", json!({ "vals": [] })).await;
     assert_eq!(r.status, 200, "{:?}", r.body);
     assert!(names(&r.body).is_empty(), "{:?}", r.body);
+}
+
+#[tokio::test]
+async fn not_in_list_excludes_the_bound_values() {
+    let (c, backend) = backend().await;
+    let r = call(&c, &backend, "/q/find_not_in", json!({ "vals": ["R", "U"] })).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    assert_eq!(names(&r.body), ["Growth"]);
+}
+
+#[tokio::test]
+async fn not_in_empty_list_matches_every_row() {
+    let (c, backend) = backend().await;
+    let r = call(&c, &backend, "/q/find_not_in", json!({ "vals": [] })).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    assert_eq!(
+        names(&r.body),
+        ["Bolt", "Brainstorm", "Counter", "Growth", "Shock"]
+    );
+}
+
+#[tokio::test]
+async fn update_where_not_in_empty_list_touches_every_match() {
+    let (c, backend) = backend().await;
+    let r = call(&c, &backend, "/m/rerank", json!({ "vals": [] })).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    let r = call(&c, &backend, "/q/reranked", json!({})).await;
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    assert_eq!(names(&r.body), ["Bolt", "Counter"]);
 }
 
 #[tokio::test]
@@ -165,7 +200,7 @@ async fn optional_in_list_present_applies() {
 #[tokio::test]
 async fn optional_empty_in_list_present_matches_nothing() {
     let (c, backend) = backend().await;
-    // Present but empty → present=1, `col IN (NULL)` → no row (distinct from absent).
+    // Present but empty → present=1, constant false → no row (distinct from absent).
     let r = call(&c, &backend, "/q/find_in_opt", json!({ "vals": [] })).await;
     assert_eq!(r.status, 200, "{:?}", r.body);
     assert!(names(&r.body).is_empty(), "{:?}", r.body);

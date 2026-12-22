@@ -20,7 +20,7 @@ use based_codegen::Dialect;
 /// How one resolved placeholder fills the positional query: a single bind, or a
 /// variable-length list expanded into one placeholder per element (`col IN (?, ?, …)`) —
 /// the mechanism behind `col in $arr` for an array-typed param. An empty list fills its
-/// placeholder with a literal `NULL` (`col IN (NULL)` matches nothing).
+/// placeholder with a literal `NULL`.
 pub enum Bound<T> {
     One(T),
     Many(Vec<T>),
@@ -45,6 +45,9 @@ impl<T> Bound<T> {
 /// A repeat `{:name AND body}` / `{:name OR body}` expands to one copy of `body` per element
 /// of `:name`'s list, joined by the operator and parenthesized, each copy's `:name` bound to
 /// its own element. An empty list yields the operator's identity (`TRUE` / `FALSE`).
+///
+/// A membership `{:name IN lhs}` expands to `lhs IN (?, …)` over `:name`'s list; an empty
+/// list yields `1 = 0`, so its negation holds for every row.
 pub fn to_positional<T: Clone>(
     sql: &str,
     dialect: Dialect,
@@ -162,6 +165,9 @@ impl<T: Clone> Scan<T> {
         let items = resolve(rep.name)
             .ok_or_else(|| rep.name.to_string())?
             .into_vec();
+        if rep.op == "IN" {
+            return self.membership(rep.body, items, resolve);
+        }
         if items.is_empty() {
             let identity: &[u8] = if rep.op == "AND" { b"TRUE" } else { b"FALSE" };
             self.out.extend_from_slice(identity);
@@ -185,10 +191,29 @@ impl<T: Clone> Scan<T> {
         self.out.push(b')');
         Ok(())
     }
+
+    /// `lhs IN (?, …)` over `items`; an empty list is a constant false.
+    fn membership(
+        &mut self,
+        lhs: &str,
+        items: Vec<T>,
+        resolve: &mut dyn FnMut(&str) -> Option<Bound<T>>,
+    ) -> Result<(), String> {
+        if items.is_empty() {
+            self.out.extend_from_slice(b"1 = 0");
+            return Ok(());
+        }
+        self.run(lhs, resolve)?;
+        self.out.extend_from_slice(b" IN (");
+        self.binds(items);
+        self.out.push(b')');
+        Ok(())
+    }
 }
 
-/// A `{:name OP body}` repeat starting at a `{`: the list placeholder, the joining operator,
-/// the body, and the offset just past the closing `}`.
+/// A `{:name OP body}` repeat (`OP` is `AND` / `OR`) or membership (`OP` is `IN`, `body` the
+/// left operand) starting at a `{`: the list placeholder, the operator, the body, and the
+/// offset just past the closing `}`.
 struct Repeat<'a> {
     name: &'a str,
     op: &'static str,
@@ -201,7 +226,7 @@ impl<'a> Repeat<'a> {
         let bytes = sql.as_bytes();
         let name_end = placeholder_end(bytes, open + 1)?;
         let rest = &sql[name_end..];
-        let op = ["AND", "OR"]
+        let op = ["AND", "OR", "IN"]
             .into_iter()
             .find(|op| rest.starts_with(&format!(" {op} ")))?;
         let body_start = name_end + op.len() + 2;
@@ -400,6 +425,24 @@ mod tests {
     fn empty_list_is_a_literal_null() {
         let (sql, ps) = many("c IN (:arr) AND d = :d", Dialect::Postgres, &[]);
         assert_eq!(sql, "c IN (NULL) AND d = $1");
+        assert_eq!(ps, vec!["d"]);
+    }
+
+    #[test]
+    fn membership_expands_the_list() {
+        let (sql, ps) = many(
+            "{:arr IN `t`.`c`} AND d = :d",
+            Dialect::Postgres,
+            &["x", "y"],
+        );
+        assert_eq!(sql, "`t`.`c` IN ($1, $2) AND d = $3");
+        assert_eq!(ps, vec!["x", "y", "d"]);
+    }
+
+    #[test]
+    fn empty_membership_is_false_not_null() {
+        let (sql, ps) = many("NOT ({:arr IN c}) AND d = :d", Dialect::MariaDb, &[]);
+        assert_eq!(sql, "NOT (1 = 0) AND d = ?");
         assert_eq!(ps, vec!["d"]);
     }
 
