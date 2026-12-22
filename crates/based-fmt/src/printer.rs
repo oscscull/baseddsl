@@ -1,7 +1,9 @@
 //! The line-based layout engine: classify source lines as blank/comment/code,
 //! walk each declaration, and emit body lines in the canonical layout while
-//! reproducing full-line comments in their original slots.
+//! reproducing full-line comments in their original slots and end-of-line comments
+//! after the line they followed.
 
+use crate::comments::comment_spans;
 use crate::*;
 
 /// Shapes wider than this (rendered on one line) break onto a line per field.
@@ -13,6 +15,8 @@ enum LineKind {
     Blank,
     Comment(String),
     Code,
+    /// A comment line already printed.
+    Taken,
 }
 
 pub(crate) struct Printer {
@@ -20,6 +24,11 @@ pub(crate) struct Printer {
     line_starts: Vec<usize>,
     /// Classification of each line, parallel to `line_starts`.
     lines: Vec<LineKind>,
+    /// The end-of-line comment following code on each line, parallel to `lines`;
+    /// taken (left `None`) once printed.
+    trailing: Vec<Option<String>>,
+    /// The highest output line an end-of-line comment has been placed on.
+    last_commented: Option<usize>,
     out: Vec<String>,
 }
 
@@ -43,10 +52,105 @@ impl Printer {
                 LineKind::Code
             });
         }
+        let mut trailing = vec![None; lines.len()];
+        for (start, end) in comment_spans(src) {
+            let l = match line_starts.binary_search(&start) {
+                Ok(l) => l,
+                Err(l) => l - 1,
+            };
+            if matches!(lines[l], LineKind::Code) {
+                trailing[l] = Some(src[start..end].to_string());
+            }
+        }
         Self {
             line_starts,
             lines,
+            trailing,
+            last_commented: None,
             out: Vec::new(),
+        }
+    }
+
+    /// Take the full-line comment on source line `i`, if it hasn't been printed yet.
+    fn take_line(&mut self, i: usize) -> Option<String> {
+        match &self.lines[i] {
+            LineKind::Comment(_) => match std::mem::replace(&mut self.lines[i], LineKind::Taken) {
+                LineKind::Comment(c) => Some(c),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Take the end-of-line comments on source lines `[from, to]`, in line order.
+    fn take_trailing(&mut self, from: usize, to: usize) -> Vec<String> {
+        let to = to.min(self.trailing.len().saturating_sub(1));
+        (from..=to)
+            .filter_map(|i| self.trailing.get_mut(i).and_then(Option::take))
+            .collect()
+    }
+
+    /// Append the end-of-line comments on `[from, to]` to the last output line.
+    fn append_trailing(&mut self, from: usize, to: usize) {
+        let cs = self.take_trailing(from, to);
+        if !cs.is_empty() {
+            if let Some(last) = self.out.last_mut() {
+                last.push(' ');
+                last.push_str(&cs.join(" "));
+                self.last_commented = Some(self.out.len() - 1);
+            }
+        }
+    }
+
+    /// Record the end-of-line comments on `[from, to]` against the last output line,
+    /// for `align_trailing` to place once the body is complete.
+    fn pend_trailing(&mut self, from: usize, to: usize, pending: &mut Vec<(usize, String)>) {
+        let cs = self.take_trailing(from, to);
+        if !cs.is_empty() {
+            pending.push((self.out.len() - 1, cs.join(" ")));
+        }
+    }
+
+    /// Append each pending comment to its output line, column-aligned across the body.
+    fn align_trailing(&mut self, pending: Vec<(usize, String)>) {
+        let col = pending
+            .iter()
+            .map(|(i, _)| self.out[*i].chars().count())
+            .max()
+            .unwrap_or(0);
+        for (i, c) in pending {
+            let line = &mut self.out[i];
+            let pad = col - line.chars().count() + 1;
+            line.push_str(&" ".repeat(pad));
+            line.push_str(&c);
+            self.last_commented = self.last_commented.max(Some(i));
+        }
+    }
+
+    /// Reproduce the comments on `[from, to]` a declaration's printer didn't place
+    /// (interior to a construct it collapses or re-lays out): a lone end-of-line comment
+    /// follows the last line; otherwise each takes its own line after it, in source order.
+    fn emit_leftover_comments(&mut self, from: usize, to: usize) {
+        let to = to.min(self.lines.len().saturating_sub(1));
+        let mut cs = Vec::new();
+        let mut full_line = false;
+        for i in from..=to {
+            if let Some(c) = self.take_line(i) {
+                cs.push(c);
+                full_line = true;
+            }
+            cs.extend(self.take_trailing(i, i));
+        }
+        let last_has_comment = self.last_commented == Some(self.out.len().saturating_sub(1));
+        match cs.as_slice() {
+            [] => {}
+            [c] if !full_line && !last_has_comment => {
+                if let Some(last) = self.out.last_mut() {
+                    last.push(' ');
+                    last.push_str(c);
+                }
+            }
+            _ => self.out.extend(cs),
         }
     }
 
@@ -62,10 +166,10 @@ impl Printer {
     /// verbatim; blank runs collapse to a single blank in the final pass.
     fn emit_trivia(&mut self, from: usize, to: usize) {
         for i in from..to {
-            match &self.lines[i] {
-                LineKind::Comment(c) => self.out.push(c.clone()),
-                LineKind::Blank => self.out.push(String::new()),
-                LineKind::Code => {}
+            match self.take_line(i) {
+                Some(c) => self.out.push(c),
+                None if matches!(self.lines[i], LineKind::Blank) => self.out.push(String::new()),
+                None => {}
             }
         }
     }
@@ -74,8 +178,8 @@ impl Printer {
     /// blank lines between decorators are dropped).
     fn emit_header_comments(&mut self, from: usize, to: usize) {
         for i in from..to {
-            if let LineKind::Comment(c) = &self.lines[i] {
-                self.out.push(c.clone());
+            if let Some(c) = self.take_line(i) {
+                self.out.push(c);
             }
         }
     }
@@ -86,7 +190,7 @@ impl Printer {
     fn emit_body_comments(&mut self, from: usize, to: usize, indent: usize) {
         let pad = INDENT.repeat(indent);
         for i in from..to.min(self.lines.len()) {
-            if let LineKind::Comment(c) = &self.lines[i] {
+            if let Some(c) = self.take_line(i) {
                 self.out.push(format!("{pad}{c}"));
             }
         }
@@ -99,7 +203,9 @@ impl Printer {
             let end = decl_span(decl).end as usize;
             self.emit_trivia(cursor, self.line_of(start));
             self.decl(decl);
-            cursor = self.line_of(end.saturating_sub(1)) + 1;
+            let (first, last) = (self.line_of(start), self.line_of(end.saturating_sub(1)));
+            self.emit_leftover_comments(first, last);
+            cursor = last + 1;
         }
         self.emit_trivia(cursor, self.lines.len());
         finish(self.out)
@@ -133,17 +239,21 @@ impl Printer {
                 self.emit_header_comments(prev + 1, item_line);
             }
             self.out.push(item.render());
-            prev_end_line = Some(self.line_of(item.end().saturating_sub(1) as usize));
+            let end_line = self.line_of(item.end().saturating_sub(1) as usize);
+            self.append_trailing(item_line, end_line);
+            prev_end_line = Some(end_line);
         }
         if let Some(prev) = prev_end_line {
             self.emit_header_comments(prev + 1, self.line_of(m.name.span.start as usize));
         }
 
+        let name_line = self.line_of(m.name.span.start as usize);
         if m.members.is_empty() {
             self.out.push(format!("{} {{}}", m.name.node));
             return;
         }
         self.out.push(format!("{} {{", m.name.node));
+        self.append_trailing(name_line, name_line);
         let name_w = m
             .members
             .iter()
@@ -160,12 +270,14 @@ impl Printer {
             .max()
             .unwrap_or(0);
         let close = self.line_of((m.span.end as usize).saturating_sub(1));
-        let mut cursor = self.line_of(m.name.span.start as usize) + 1;
+        let mut cursor = name_line + 1;
+        let mut pending = Vec::new();
         for member in &m.members {
             let sp = member_span(member);
             let ml = self.line_of(sp.start as usize);
             self.emit_body_comments(cursor, ml.max(cursor), 1);
-            cursor = self.line_of((sp.end as usize).saturating_sub(1)) + 1;
+            let end_line = self.line_of((sp.end as usize).saturating_sub(1));
+            cursor = end_line + 1;
             self.out.push(match member {
                 Member::Field(f) => format!("{INDENT}{}", field(f, name_w, inverse_w)),
                 Member::Index(ix) => format!("{INDENT}{}", index_decl(ix)),
@@ -176,9 +288,12 @@ impl Printer {
                     format!("{INDENT}{} = {}", g.name.node, shape_expr(&g.expr, 0))
                 }
             });
+            self.pend_trailing(ml, end_line.min(close.saturating_sub(1)), &mut pending);
         }
+        self.align_trailing(pending);
         self.emit_body_comments(cursor, close, 1);
         self.out.push("}".to_string());
+        self.append_trailing(close, close);
     }
 
     // ---------- shapes -----------------------------------------------------
@@ -216,19 +331,34 @@ impl Printer {
             })
             .max()
             .unwrap_or(0);
+        let open = self.line_of(s.name.span.start as usize);
+        self.append_trailing(open, open);
         let close = self.line_of((s.span.end as usize).saturating_sub(1));
-        let mut cursor = self.line_of(s.name.span.start as usize) + 1;
-        for f in &s.body {
-            if let Some(st) = shape_field_start(f) {
-                let fl = self.line_of(st as usize);
-                self.emit_body_comments(cursor, fl.max(cursor), 1);
-                cursor = fl + 1;
-            }
+        let mut cursor = open + 1;
+        let starts: Vec<usize> = s
+            .body
+            .iter()
+            .map(|f| shape_field_start(f).map_or(cursor, |st| self.line_of(st as usize)))
+            .collect();
+        let mut pending = Vec::new();
+        for (i, f) in s.body.iter().enumerate() {
+            let fl = starts[i];
+            self.emit_body_comments(cursor, fl.max(cursor), 1);
+            cursor = fl.max(cursor) + 1;
             self.out
                 .push(format!("{INDENT}{}", shape_field_block(f, rename_w)));
+            // A field owns its lines up to the next field's start (or the closing brace).
+            let next = starts.get(i + 1).copied().unwrap_or(close);
+            self.pend_trailing(
+                fl,
+                next.saturating_sub(1).max(fl).min(close.saturating_sub(1)),
+                &mut pending,
+            );
         }
+        self.align_trailing(pending);
         self.emit_body_comments(cursor, close, 1);
         self.out.push("}".to_string());
+        self.append_trailing(close, close);
     }
 
     // ---------- queries ----------------------------------------------------
@@ -314,8 +444,10 @@ impl Printer {
         ));
         let open = self.line_of(m.name.span.start as usize);
         let close = self.line_of((m.span.end as usize).saturating_sub(1));
+        self.append_trailing(open, open);
         self.write_body(&m.body, open, close, 1);
         self.out.push("}".to_string());
+        self.append_trailing(close, close);
     }
 
     /// Render a sequence of write statements (a mutation body or a `tx` block), reproducing
@@ -331,30 +463,45 @@ impl Printer {
     ) {
         let pad = INDENT.repeat(indent);
         let mut cursor = open_line + 1;
-        for w in writes {
-            if let Some(st) = write_start(w) {
-                let wl = self.line_of(st as usize);
+        let starts: Vec<Option<usize>> = writes
+            .iter()
+            .map(|w| write_start(w).map(|st| self.line_of(st as usize)))
+            .collect();
+        let mut pending = Vec::new();
+        for (i, w) in writes.iter().enumerate() {
+            let wl = starts[i];
+            if let Some(wl) = wl {
                 self.emit_body_comments(cursor, wl.max(cursor), indent);
                 cursor = wl + 1;
             }
-            match w {
-                WriteStmt::Tx(inner) => {
-                    self.out.push(format!("{pad}tx {{"));
-                    let inner_open = inner
-                        .first()
-                        .and_then(write_start)
-                        .map_or(cursor, |s| self.line_of(s as usize));
-                    let inner_close = inner
-                        .last()
-                        .and_then(write_start)
-                        .map_or(inner_open, |s| self.line_of(s as usize) + 1);
-                    self.write_body(inner, inner_open.saturating_sub(1), inner_close, indent + 1);
-                    self.out.push(format!("{pad}}}"));
-                    cursor = inner_close;
+            if let WriteStmt::Tx(inner) = w {
+                self.out.push(format!("{pad}tx {{"));
+                if let Some(wl) = wl {
+                    self.append_trailing(wl, wl);
                 }
-                _ => self.out.push(format!("{pad}{};", write_line(w))),
+                let inner_open = inner
+                    .first()
+                    .and_then(write_start)
+                    .map_or(cursor, |s| self.line_of(s as usize));
+                let inner_close = inner
+                    .last()
+                    .and_then(write_start)
+                    .map_or(inner_open, |s| self.line_of(s as usize) + 1);
+                self.write_body(inner, inner_open.saturating_sub(1), inner_close, indent + 1);
+                self.out.push(format!("{pad}}}"));
+                cursor = inner_close;
+            } else {
+                self.out.push(format!("{pad}{};", write_line(w)));
+                // A statement prints on one line, so it owns every source line up
+                // to the next statement's start (or the body's closing line).
+                if let Some(wl) = wl {
+                    let next = starts[i + 1..].iter().flatten().next().copied();
+                    let last = next.unwrap_or(close_line).saturating_sub(1).max(wl);
+                    self.pend_trailing(wl, last, &mut pending);
+                }
             }
         }
+        self.align_trailing(pending);
         self.emit_body_comments(cursor, close_line, indent);
     }
 }

@@ -287,6 +287,49 @@ fn comments_preserved_inside_shape_body() {
 }
 
 #[test]
+fn end_of_line_comments_on_fields_survive_aligned() {
+    let src = "PatreonCredential {\n  id:         serial\n  account:    text (unique)   # \"creator\"\n  expires_at: text            # RFC 3339\n}\n";
+    assert_eq!(
+        fmt(src),
+        "PatreonCredential {\n  id:         serial\n  account:    text (unique) # \"creator\"\n  expires_at: text          # RFC 3339\n}\n"
+    );
+}
+
+#[test]
+fn end_of_line_comments_on_headers_and_braces_survive() {
+    let src = "@soft_delete(deleted_at) # soft\nOrder { # open\n  deleted_at: timestamp? # when\n} # close\n";
+    assert_eq!(fmt(src), src);
+}
+
+#[test]
+fn end_of_line_comments_in_mutation_and_shape_bodies_survive() {
+    let src = "mutation m(name: text) -> ok { # open\n  create M { name = $name }; # make it\n  create M { name = \"x\" };   # drop it\n} # close\n";
+    assert_eq!(fmt(src), src);
+    let src = "shape S from M {\n  aaaaaaaaaaaaaaaaaaaaaaa # first\n  bbbbbbbbbbbbbbbbbbbbbbb\n  c                       # third\n}\n";
+    assert_eq!(fmt(src), src);
+}
+
+#[test]
+fn end_of_line_comment_on_single_line_decl_survives() {
+    let src = "enum Status { active, archived } # lifecycle\n";
+    assert_eq!(fmt(src), src);
+}
+
+#[test]
+fn hash_inside_string_or_raw_is_not_a_comment() {
+    let src = "M {\n  tag: text (default \"#x\") # real\n}\n";
+    assert_eq!(fmt(src), src);
+}
+
+#[test]
+fn comments_collapsed_into_one_line_construct_keep_their_text() {
+    let src = "mutation m(name: text) -> ok {\n  create M { # a\n    name = $name # b\n  };\n}\n";
+    let out = fmt(src);
+    assert!(out.contains("# a") && out.contains("# b"), "{out}");
+    assert_eq!(fmt(&out), out, "not idempotent");
+}
+
+#[test]
 fn upsert_spread_round_trips() {
     let src = "mutation restock(rows: InvIn[]) -> ok scoped Tenant {\n  create Inventory[] from $rows on conflict (org, sku) update { ...incoming };\n}\n";
     assert_eq!(fmt(src), src);
@@ -536,4 +579,14 @@ fn limit_clause_round_trips() {
         fmt("query t() -> Card[] { list Run limit (3); }"),
         "query t() -> Card[] { list Run limit (3); }\n"
     );
+}
+
+#[test]
+fn comments_inside_a_query_block_are_kept() {
+    let src = "query q() -> M[] {\n  # inside\n  list M where (id = 1) # a\n    order (id) # b\n    limit (10)\n}\n";
+    let out = fmt(src);
+    for c in ["# inside", "# a", "# b"] {
+        assert!(out.contains(c), "{c} lost:\n{out}");
+    }
+    assert_eq!(fmt(&out), out, "not idempotent");
 }
