@@ -16,7 +16,7 @@ pub(crate) fn compare_sql(dialect: Dialect, lhs: &str, op: Op, rhs: &str) -> Str
         Op::Like => "LIKE",
         Op::LikeAll => return like_list(dialect, lhs, Quantifier::All, rhs),
         Op::LikeAny => return like_list(dialect, lhs, Quantifier::Any, rhs),
-        Op::In => return format!("{lhs} IN ({rhs})"),
+        Op::In => return in_list(lhs, rhs),
         Op::Has => {
             return match dialect {
                 Dialect::Postgres => format!("{lhs} @> {rhs}"),
@@ -25,6 +25,17 @@ pub(crate) fn compare_sql(dialect: Dialect, lhs: &str, op: Op, rhs: &str) -> Str
         }
     };
     format!("{lhs} {sym} {rhs}")
+}
+
+/// `lhs IN (…)` against a runtime-sized list placeholder, written as a `{:p IN lhs}` the
+/// runtime expands — to `lhs IN (?, …)`, or a constant false for an empty list so `not (…)`
+/// is its exact complement (`IN (NULL)` would be NULL under negation too).
+fn in_list(lhs: &str, rhs: &str) -> String {
+    if rhs.starts_with(':') {
+        format!("{{{rhs} IN {lhs}}}")
+    } else {
+        format!("{lhs} IN ({rhs})")
+    }
 }
 
 pub(crate) fn arith_op_sql(op: ArithOp) -> &'static str {

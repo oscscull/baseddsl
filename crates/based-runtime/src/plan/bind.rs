@@ -74,8 +74,8 @@ pub(crate) fn bind_param(
 /// Coerce an array-typed arg (`col in $arr`) into a bind [`SqlValue::List`]: the arg must be a
 /// JSON array, each element coerced against the column's scalar `family`. A non-array arg is a
 /// boundary error; a `null` element is rejected (an `IN (NULL)` never matches, so a null in the
-/// list is meaningless). An empty array is valid — it lowers to `col IN (NULL)` (matches
-/// nothing) at expansion time.
+/// list is meaningless). An empty array is valid — it lowers to a constant false at expansion
+/// time, so `not (col in $arr)` matches every row.
 pub(crate) fn coerce_list(v: &serde_json::Value, family: Family) -> Result<SqlValue, CoerceError> {
     match v {
         serde_json::Value::Array(items) => {
