@@ -6,15 +6,21 @@
 //! re-parsing the output yields the same declarations.
 //!
 //! Comments are lexer-skipped, so the printer recovers them from the source text
-//! directly: a `.bsl` comment is a full-line `#` comment, reproduced verbatim in its
-//! original slot — before a declaration, between a model's decorators, or between the
-//! members of a body (a model's fields, a mutation's statements, a shape's fields),
-//! re-indented to the body. Comments interior to a construct the printer renders on a
-//! single line (an inline `{ a = 1, b = 2 }` assign block) may reflow to the nearest
-//! member boundary rather than staying mid-line.
+//! directly. A full-line `#` comment is reproduced verbatim in its original slot —
+//! before a declaration, between a model's decorators, or between the members of a
+//! body (a model's fields, a mutation's statements, a shape's fields), re-indented to
+//! the body. An end-of-line comment stays after the member or statement it followed,
+//! column-aligned within the body. Comments interior to a construct the printer
+//! renders on a single line (an inline `{ a = 1, b = 2 }` assign block) may reflow to
+//! the nearest member boundary rather than staying mid-line.
+//!
+//! Formatting never drops comment text: if the output's comments don't carry every
+//! character of the input's, formatting fails rather than rewrite the file.
 
 use based_ast::*;
 use based_diagnostics::Diagnostic;
+
+mod comments;
 
 mod enums;
 mod expr;
@@ -52,7 +58,30 @@ pub(crate) use value::*;
 /// formatted).
 pub fn format_source(src: &str) -> Result<String, Vec<Diagnostic>> {
     let parsed = based_parser::parse_file(src, FileId(0))?;
-    Ok(Printer::new(src).file(&parsed.decls))
+    let out = Printer::new(src).file(&parsed.decls);
+    if comment_chars(src) != comment_chars(&out) {
+        return Err(vec![Diagnostic::error(
+            "E0003",
+            "formatting would lose comment text; file left unformatted",
+        )
+        .note(
+            "this is a formatter bug: please report it with the comment's position",
+        )]);
+    }
+    Ok(out)
+}
+
+/// The non-whitespace characters of every comment in `src`, sorted: equal for two
+/// sources exactly when no comment text was lost or added, however comments were
+/// regrouped onto lines.
+fn comment_chars(src: &str) -> Vec<char> {
+    let mut chars: Vec<char> = comments::comment_texts(src)
+        .into_iter()
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    chars.sort_unstable();
+    chars
 }
 
 /// Whether a source is already canonically formatted.
